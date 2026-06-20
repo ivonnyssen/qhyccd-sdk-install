@@ -10,40 +10,50 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Exercise both packaging schemes on every platform:
+        #   25.09.29 -> legacy packaging, 26.06.04 -> new packaging.
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+        version: ["25.09.29", "26.06.04"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
-      
+
       - name: Install QHYCCD SDK
         uses: ./
         with:
-          version: "25.09.29"
-      
+          version: ${{ matrix.version }}
+
       - name: Verify Installation (Linux)
         if: runner.os == 'Linux'
         run: |
-          find . -name "*.so*" -o -name "*.a" | head -10
-          if [ $(find . -name "*.so*" -o -name "*.a" | wc -l) -eq 0 ]; then
-            echo "No QHYCCD SDK files found"
+          # The Linux SDK installs into system paths, so assert the runtime library
+          # and the dynamic linker cache rather than just looking for files on disk.
+          ls -l /usr/local/lib/libqhyccd.so* || true
+          if [ ! -e /usr/local/lib/libqhyccd.so ]; then
+            echo "libqhyccd.so was not installed to /usr/local/lib"
             exit 1
           fi
-          
+          if ! ldconfig -p | grep -q qhyccd; then
+            echo "libqhyccd is not registered with the dynamic linker"
+            exit 1
+          fi
+
       - name: Verify Installation (Windows)
         if: runner.os == 'Windows'
         run: |
-          Get-ChildItem -Recurse -Include "*.dll", "*.lib" | Select-Object -First 10 | Format-Table Name, Length
-          if ((Get-ChildItem -Recurse -Include "*.dll", "*.lib").Count -eq 0) {
+          $found = Get-ChildItem -Recurse -Include "qhyccd.dll", "qhyccd.lib"
+          $found | Select-Object -First 10 | Format-Table FullName
+          if ($found.Count -eq 0) {
             Write-Host "No QHYCCD SDK files found"
             exit 1
           }
         shell: powershell
-        
+
       - name: Verify Installation (macOS)
         if: runner.os == 'macOS'
         run: |
-          find . -name "*.dylib" -o -name "*.framework" -o -name "*.a" | head -10
-          if [ $(find . -name "*.dylib" -o -name "*.framework" -o -name "*.a" | wc -l) -eq 0 ]; then
+          find . -name "*.dylib" -o -name "*.a" | head -10
+          if [ $(find . -name "*.dylib" -o -name "*.a" | wc -l) -eq 0 ]; then
             echo "No QHYCCD SDK files found"
             exit 1
           fi
