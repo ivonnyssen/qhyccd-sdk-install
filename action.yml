@@ -7,7 +7,7 @@ branding:
 
 inputs:
   version:
-    description: "QHYCCD SDK version to install (required)"
+    description: "QHYCCD SDK version to install (required), e.g. 25.09.29 or 26.06.04"
     required: true
   cache:
     description: "Enable caching of downloaded files"
@@ -17,45 +17,121 @@ inputs:
 runs:
   using: composite
   steps:
-    - id: cache-key
-      run: echo "key=qhyccd-sdk-${{ inputs.version }}-${{ runner.os }}" >> $GITHUB_OUTPUT
+    # Resolve the packaging scheme for the requested version.
+    #
+    # QHYCCD changed its SDK packaging starting with 26.06.04:
+    #   - old (<= 25.x):  directory = dotted version (e.g. 25.09.29),
+    #                     archives sdk_linux64_*.tgz / sdk_Arm64_*.tgz / sdk_WinMix_*.zip /
+    #                     sdk_macMix_*.tgz / sdk_mac_arm_*.tgz
+    #   - new (>= 26.06.04): directory = YYMMDD with no dots (e.g. 260604),
+    #                     archives sdk_linux64_*.tar.gz / sdk_linux_arm64_*.tar.gz /
+    #                     sdk_win64_*.zip / sdk_mac_x64_*.tar.gz / sdk_mac_arm_*.tar.gz
+    #
+    # The two schemes are orthogonal: a given version exists under exactly one of them.
+    # We select by a numeric YYMMDD threshold (>= 260604 -> new). Downloads fail loudly
+    # on a 404 so a future upstream scheme change is easy to diagnose.
+    - id: setup
       shell: bash
+      run: |
+        VERSION="${{ inputs.version }}"
+        VY="${VERSION%%.*}"
+        REST="${VERSION#*.}"
+        VM="${REST%%.*}"
+        VD="${REST##*.}"
+        KEY=$(( 10#${VY:-0} * 10000 + 10#${VM:-0} * 100 + 10#${VD:-0} ))
+        if [ "$KEY" -ge 260604 ]; then
+          echo "QHYCCD SDK $VERSION -> new packaging scheme (dir ${VERSION//./})"
+          echo "packaging=new" >> "$GITHUB_OUTPUT"
+          echo "dir=${VERSION//./}" >> "$GITHUB_OUTPUT"
+        else
+          echo "QHYCCD SDK $VERSION -> legacy packaging scheme (dir $VERSION)"
+          echo "packaging=old" >> "$GITHUB_OUTPUT"
+          echo "dir=$VERSION" >> "$GITHUB_OUTPUT"
+        fi
+        echo "cache-key=qhyccd-sdk-${VERSION}-${{ runner.os }}-${{ runner.arch }}" >> "$GITHUB_OUTPUT"
 
     - id: cache-restore
       if: inputs.cache == 'true'
       continue-on-error: true
       uses: actions/cache/restore@v5
       with:
-        key: ${{ steps.cache-key.outputs.key }}
+        key: ${{ steps.setup.outputs.cache-key }}
         restore-keys: |
+          qhyccd-sdk-${{ inputs.version }}-${{ runner.os }}-
           qhyccd-sdk-${{ inputs.version }}-
           qhyccd-sdk-
         path: |
           sdk_linux64_*.tgz
+          sdk_linux64_*.tar.gz
+          sdk_Arm64_*.tgz
+          sdk_linux_arm64_*.tar.gz
           sdk_WinMix_*.zip
+          sdk_win64_*.zip
           sdk_macMix_*.tgz
+          sdk_mac_x64_*.tar.gz
           sdk_mac_arm_*.tgz
+          sdk_mac_arm_*.tar.gz
 
     - id: install-linux
       if: runner.os == 'Linux'
       run: |
-        FILE="sdk_linux64_${{ inputs.version }}.tgz"
+        VERSION="${{ inputs.version }}"
+        DIR="${{ steps.setup.outputs.dir }}"
+        PACKAGING="${{ steps.setup.outputs.packaging }}"
+        ARCH="$(uname -m)"
+        if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+          if [ "$PACKAGING" = "new" ]; then
+            FILE="sdk_linux_arm64_${VERSION}.tar.gz"
+          else
+            FILE="sdk_Arm64_${VERSION}.tgz"
+          fi
+        else
+          if [ "$PACKAGING" = "new" ]; then
+            FILE="sdk_linux64_${VERSION}.tar.gz"
+          else
+            FILE="sdk_linux64_${VERSION}.tgz"
+          fi
+        fi
         if [ ! -f "$FILE" ]; then
-          wget "https://www.qhyccd.com/file/repository/publish/SDK/${{ inputs.version }}/$FILE"
+          wget "https://www.qhyccd.com/file/repository/publish/SDK/${DIR}/${FILE}"
         else
           echo "Using cached $FILE"
         fi
         tar xzf "$FILE"
-        cd "sdk_linux64_${{ inputs.version }}/"
-        sudo sh install.sh
+        EXDIR="${FILE%.tar.gz}"
+        EXDIR="${EXDIR%.tgz}"
+        cd "$EXDIR"
+        if [ -f install.sh ]; then
+          # Legacy packaging ships an installer.
+          sudo sh install.sh
+        else
+          # New packaging ships a staged root (etc/ lib/ sbin/ usr/) with no installer.
+          # Reproduce what install.sh did: merge each staged tree's *contents* into the
+          # corresponding location under / and refresh the dynamic linker cache.
+          # We copy "$d/." into "/$d/" (rather than "$d" into "/") so the copy follows
+          # the /lib and /sbin symlinks on usrmerge systems (Ubuntu 24.04+) instead of
+          # trying to replace them, while cp -a still preserves the
+          # libqhyccd.so -> .so.20 -> .so.<ver> symlink chain that consumers require.
+          for d in etc lib sbin usr; do
+            if [ -d "$d" ]; then sudo cp -a "$d/." "/$d/"; fi
+          done
+          sudo ldconfig
+        fi
       shell: bash
 
     - id: install-windows
       if: runner.os == 'Windows'
       run: |
-        $file = "sdk_WinMix_${{ inputs.version }}.zip"
+        $version = "${{ inputs.version }}"
+        $dir = "${{ steps.setup.outputs.dir }}"
+        $packaging = "${{ steps.setup.outputs.packaging }}"
+        if ($packaging -eq "new") {
+          $file = "sdk_win64_$version.zip"
+        } else {
+          $file = "sdk_WinMix_$version.zip"
+        }
         if (-not (Test-Path $file)) {
-          Invoke-WebRequest "https://www.qhyccd.com/file/repository/publish/SDK/${{ inputs.version }}/$file" -OutFile $file -UseBasicParsing
+          Invoke-WebRequest "https://www.qhyccd.com/file/repository/publish/SDK/$dir/$file" -OutFile $file -UseBasicParsing
         } else {
           Write-Host "Using cached $file"
         }
@@ -65,22 +141,38 @@ runs:
     - id: add-path-windows
       if: runner.os == 'Windows'
       run: |
-        echo "${{ github.workspace }}\pkg_win\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        $version = "${{ inputs.version }}"
+        $packaging = "${{ steps.setup.outputs.packaging }}"
+        if ($packaging -eq "new") {
+          $x64 = "${{ github.workspace }}\sdk_win64_$version\x64"
+        } else {
+          $x64 = "${{ github.workspace }}\pkg_win\x64"
+        }
+        echo $x64 | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       shell: powershell
 
     - id: install-macos
       if: runner.os == 'macOS'
       run: |
+        VERSION="${{ inputs.version }}"
+        DIR="${{ steps.setup.outputs.dir }}"
+        PACKAGING="${{ steps.setup.outputs.packaging }}"
         if [[ $(uname -m) == "arm64" ]]; then
-          file="sdk_mac_arm_${{ inputs.version }}.tgz"
-          url="https://www.qhyccd.com/file/repository/publish/SDK/${{ inputs.version }}/sdk_mac_arm_${{ inputs.version }}.tgz"
+          if [ "$PACKAGING" = "new" ]; then
+            file="sdk_mac_arm_${VERSION}.tar.gz"
+          else
+            file="sdk_mac_arm_${VERSION}.tgz"
+          fi
         else
-          file="sdk_macMix_${{ inputs.version }}.tgz"
-          url="https://www.qhyccd.com/file/repository/publish/SDK/${{ inputs.version }}/sdk_macMix_${{ inputs.version }}.tgz"
+          if [ "$PACKAGING" = "new" ]; then
+            file="sdk_mac_x64_${VERSION}.tar.gz"
+          else
+            file="sdk_macMix_${VERSION}.tgz"
+          fi
         fi
 
         if [ ! -f "$file" ]; then
-          wget "$url"
+          wget "https://www.qhyccd.com/file/repository/publish/SDK/${DIR}/${file}"
         else
           echo "Using cached $file"
         fi
@@ -90,11 +182,18 @@ runs:
     - id: add-path-macos
       if: runner.os == 'macOS'
       run: |
+        VERSION="${{ inputs.version }}"
+        PACKAGING="${{ steps.setup.outputs.packaging }}"
         if [[ $(uname -m) == "arm64" ]]; then
-          echo "${{ github.workspace }}/sdk_mac_arm_${{ inputs.version }}" >> $GITHUB_PATH
+          dir="sdk_mac_arm_${VERSION}"
         else
-          echo "${{ github.workspace }}/sdk_macMix_${{ inputs.version }}" >> $GITHUB_PATH
+          if [ "$PACKAGING" = "new" ]; then
+            dir="sdk_mac_x64_${VERSION}"
+          else
+            dir="sdk_macMix_${VERSION}"
+          fi
         fi
+        echo "${{ github.workspace }}/${dir}" >> $GITHUB_PATH
       shell: bash
 
     - id: cache-save
@@ -102,9 +201,15 @@ runs:
       continue-on-error: true
       uses: actions/cache/save@v5
       with:
-        key: ${{ steps.cache-key.outputs.key }}
+        key: ${{ steps.setup.outputs.cache-key }}
         path: |
           sdk_linux64_*.tgz
+          sdk_linux64_*.tar.gz
+          sdk_Arm64_*.tgz
+          sdk_linux_arm64_*.tar.gz
           sdk_WinMix_*.zip
+          sdk_win64_*.zip
           sdk_macMix_*.tgz
+          sdk_mac_x64_*.tar.gz
           sdk_mac_arm_*.tgz
+          sdk_mac_arm_*.tar.gz
