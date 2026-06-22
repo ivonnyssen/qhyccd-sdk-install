@@ -57,3 +57,47 @@ jobs:
             echo "No QHYCCD SDK files found"
             exit 1
           fi
+
+  # Sudo-free Linux install (install: env). Exercises both packaging schemes on
+  # both Linux arches and asserts the env-var contract instead of a system
+  # install: QHYCCD_SDK_DIR is exported, holds libqhyccd.a, and nothing landed in
+  # /usr/local/lib (proving no sudo/root write happened).
+  test-env:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        version: ["25.09.29", "26.06.04"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install QHYCCD SDK (sudo-free)
+        uses: ./
+        with:
+          version: ${{ matrix.version }}
+          install: env
+
+      # QHYCCD_SDK_DIR is written to $GITHUB_ENV by the action, so it is only
+      # visible to *subsequent* steps — assert it here, not inside the action step.
+      - name: Verify env-mode install
+        run: |
+          if [ -z "${QHYCCD_SDK_DIR:-}" ]; then
+            echo "QHYCCD_SDK_DIR was not exported"
+            exit 1
+          fi
+          echo "QHYCCD_SDK_DIR=$QHYCCD_SDK_DIR"
+          if [ ! -f "$QHYCCD_SDK_DIR/libqhyccd.a" ]; then
+            echo "libqhyccd.a not found in QHYCCD_SDK_DIR"
+            exit 1
+          fi
+          # Must be an absolute path (a later build runs from a different CWD).
+          case "$QHYCCD_SDK_DIR" in
+            /*) ;;
+            *) echo "QHYCCD_SDK_DIR is not absolute: $QHYCCD_SDK_DIR"; exit 1 ;;
+          esac
+          # Sudo-free: the action must not have written the SDK into system dirs.
+          if [ -e /usr/local/lib/libqhyccd.so ] || [ -e /usr/local/lib/libqhyccd.a ]; then
+            echo "env mode unexpectedly installed into /usr/local/lib"
+            exit 1
+          fi

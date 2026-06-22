@@ -25,6 +25,7 @@ GitHub Action to install [QHYCCD SDK](https://www.qhyccd.com) on Linux, Windows,
 |------|-------------|---------|
 | `version` | QHYCCD SDK version to install (required) | - |
 | `cache` | Enable caching of downloaded files | `true` |
+| `install` | Linux install mode: `system` (copy into `/usr/local` + `ldconfig`, needs sudo) or `env` (sudo-free; exports `QHYCCD_SDK_DIR`). Ignored on Windows/macOS. | `system` |
 
 ## Features
 
@@ -39,6 +40,38 @@ GitHub Action to install [QHYCCD SDK](https://www.qhyccd.com) on Linux, Windows,
 - Linux (ARM64 / aarch64) - Same system installation as x64
 - Windows (x64) - Extracts SDK and automatically adds the `x64` directory to `PATH`
 - macOS (Intel/Apple Silicon) - Extracts SDK and automatically adds the package directory to `PATH`
+
+## Sudo-free Linux install (`install: env`)
+
+The default Linux install copies the SDK into `/usr/local` and runs `ldconfig`,
+both of which need root. On an **unprivileged runner** — for example a sudo-less
+self-hosted runner that deliberately gives its job user no root, so that
+dependency build scripts cannot escalate — that copy is not possible.
+
+Set `install: env` to install without sudo:
+
+```yaml
+- uses: ivonnyssen/qhyccd-sdk-install@v4
+  with:
+    version: "26.06.04"
+    install: env
+
+- name: Build (links libqhyccd.a from $QHYCCD_SDK_DIR)
+  run: cargo build --release   # your build reads QHYCCD_SDK_DIR
+```
+
+In `env` mode the action extracts the SDK under the workspace, runs **no**
+`sudo cp` and **no** `ldconfig`, and exports `QHYCCD_SDK_DIR` (the directory
+holding `libqhyccd.a`, e.g. `…/usr/local/lib`) to `$GITHUB_ENV`. Your build must
+read that variable and add it to the linker search path. Because the SDK is
+linked **statically** (against `libqhyccd.a`), nothing else from the package is
+needed at build time — no `.so` runtime chain, no udev rules, no `ldconfig`, and
+no `LD_LIBRARY_PATH`. (`env` mode therefore does **not** provision udev rules or
+firmware, so it is for build/CI and simulator testing, not for talking to real
+QHYCCD hardware on that runner.)
+
+This is Linux-only. Windows and macOS already extract the SDK and add it to
+`PATH` without sudo, so `install` is ignored there.
 
 ## Packaging Notes
 

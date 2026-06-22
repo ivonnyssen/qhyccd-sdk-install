@@ -13,6 +13,17 @@ inputs:
     description: "Enable caching of downloaded files"
     required: false
     default: 'true'
+  install:
+    description: >-
+      Linux install mode. 'system' (default) copies the SDK into /usr/local and
+      runs ldconfig — this needs root/sudo. 'env' is sudo-free: it leaves the SDK
+      extracted under the workspace and exports QHYCCD_SDK_DIR (the directory
+      holding libqhyccd.a) to $GITHUB_ENV for a later build step to read. Use
+      'env' on unprivileged runners (e.g. a sudo-less self-hosted runner) where
+      a build links the SDK statically. Ignored on Windows and macOS, which
+      always extract-and-PATH with no sudo.
+    required: false
+    default: 'system'
 
 runs:
   using: composite
@@ -78,6 +89,7 @@ runs:
         VERSION="${{ inputs.version }}"
         DIR="${{ steps.setup.outputs.dir }}"
         PACKAGING="${{ steps.setup.outputs.packaging }}"
+        INSTALL="${{ inputs.install }}"
         ARCH="$(uname -m)"
         if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
           if [ "$PACKAGING" = "new" ]; then
@@ -100,22 +112,48 @@ runs:
         tar xzf "$FILE"
         EXDIR="${FILE%.tar.gz}"
         EXDIR="${EXDIR%.tgz}"
-        cd "$EXDIR"
-        if [ -f install.sh ]; then
-          # Legacy packaging ships an installer.
-          sudo sh install.sh
+
+        if [ "$INSTALL" = "env" ]; then
+          # Sudo-free install. Do NOT touch / and do NOT run install.sh — both
+          # need root. Instead, locate the statically-linkable libqhyccd.a inside
+          # the extracted tree and export its directory as QHYCCD_SDK_DIR so a
+          # later build step can add it to the linker search path. This works for
+          # both packaging schemes: the .a lives at the same
+          # <EXDIR>/usr/local/lib/libqhyccd.a in legacy and new packaging, and is
+          # the only libqhyccd.a in the tree (unlike qhyccd.h, which the bundled
+          # demos duplicate). A static link needs nothing else from the SDK — no
+          # .so chain, no udev rules, no ldconfig — so this is enough to build.
+          LIB="$(find "$EXDIR" -type f -name libqhyccd.a -print -quit)"
+          if [ -z "$LIB" ]; then
+            echo "::error::install: env — libqhyccd.a not found under $EXDIR; the SDK archive may have changed its layout."
+            exit 1
+          fi
+          # Resolve an ABSOLUTE path. $GITHUB_ENV persists to later steps, but a
+          # consumer's build runs from a different working directory, so a path
+          # relative to here would mis-resolve.
+          SDK_DIR="$(cd "$(dirname "$LIB")" && pwd)"
+          echo "QHYCCD_SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "QHYCCD SDK installed (sudo-free): QHYCCD_SDK_DIR=$SDK_DIR"
         else
-          # New packaging ships a staged root (etc/ lib/ sbin/ usr/) with no installer.
-          # Reproduce what install.sh did: merge each staged tree's *contents* into the
-          # corresponding location under / and refresh the dynamic linker cache.
-          # We copy "$d/." into "/$d/" (rather than "$d" into "/") so the copy follows
-          # the /lib and /sbin symlinks on usrmerge systems (Ubuntu 24.04+) instead of
-          # trying to replace them, while cp -a still preserves the
-          # libqhyccd.so -> .so.20 -> .so.<ver> symlink chain that consumers require.
-          for d in etc lib sbin usr; do
-            if [ -d "$d" ]; then sudo cp -a "$d/." "/$d/"; fi
-          done
-          sudo ldconfig
+          # System install (default): copy the SDK into /usr/local and refresh the
+          # dynamic linker cache. Needs root/sudo.
+          cd "$EXDIR"
+          if [ -f install.sh ]; then
+            # Legacy packaging ships an installer.
+            sudo sh install.sh
+          else
+            # New packaging ships a staged root (etc/ lib/ sbin/ usr/) with no installer.
+            # Reproduce what install.sh did: merge each staged tree's *contents* into the
+            # corresponding location under / and refresh the dynamic linker cache.
+            # We copy "$d/." into "/$d/" (rather than "$d" into "/") so the copy follows
+            # the /lib and /sbin symlinks on usrmerge systems (Ubuntu 24.04+) instead of
+            # trying to replace them, while cp -a still preserves the
+            # libqhyccd.so -> .so.20 -> .so.<ver> symlink chain that consumers require.
+            for d in etc lib sbin usr; do
+              if [ -d "$d" ]; then sudo cp -a "$d/." "/$d/"; fi
+            done
+            sudo ldconfig
+          fi
         fi
       shell: bash
 
